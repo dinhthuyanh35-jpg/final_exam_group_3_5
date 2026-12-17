@@ -1,0 +1,34 @@
+
+# --- Cốt lõi & Giao diện ---
+alpaca-py
+pandas
+numpy
+matplotlib
+streamlit
+plotly
+tiktoken
+
+# --- API Server ---
+fastapi
+uvicorn[standard]
+pydantic
+
+# --- Real-time Streaming (Kafka / Redpanda) ---
+confluent-kafka
+# aiokafka
+
+# --- Embedding, Similarity & Giảm chiều (PCA, t-SNE) ---
+scikit-learn
+scipy
+sentence-transformers
+
+# --- RAG & Vector DB ---
+chromadb
+langchain
+langchain-community
+# openai
+
+# --- Bổ trợ dữ liệu tài chính & tin tức ---
+yfinance
+beautifulsoup4
+requests

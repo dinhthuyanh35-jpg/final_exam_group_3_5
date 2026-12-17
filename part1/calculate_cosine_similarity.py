@@ -5,7 +5,7 @@ import json
 
 
 file_name = "Embedding Vector.txt"
-def cosine_simularity(vecto_a, vecto_b):
+def cosine_similarity(vecto_a, vecto_b):
     vecto_dot = np.dot(vecto_a, vecto_b)
     length_a = math.sqrt(sum(vecto_a[i]**2 for i in range(len(vecto_a))))
     length_b = math.sqrt(sum(vecto_b[i]**2 for i in range(len(vecto_b))))
@@ -33,7 +33,7 @@ if __name__ == "__main__":
         for j in range(i+1, len(name)):
             name_A = name[i]
             name_B = name[j]
-            print(f"Cosin similarity: {name_A} - {name_B}: ",cosine_simularity(json_embedding[name_A], json_embedding[name_B]))
+            print(f"Cosin similarity: {name_A} - {name_B}: ",cosine_similarity(json_embedding[name_A], json_embedding[name_B]))
 
 
 
