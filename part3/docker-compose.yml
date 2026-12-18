@@ -143,8 +143,13 @@ services:
       - embedded
       - -l
       - /opt/sql-client/lib
+      - -f
+      - /opt/flink/ddl.sql
     depends_on:
       - jobmanager
+      - taskmanager
+      - redpanda-1
+      - redpanda-2
     environment:
       - |
         FLINK_PROPERTIES=
