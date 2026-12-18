@@ -87,10 +87,7 @@ cd part3
 - **Truy cập giao diện:**
   - Redpanda: http://localhost:8080
   - Flink Web: http://localhost:8081
-- **Chạy SQL Client:**
-  ```powershell
-  docker compose run sql-client
-  ```
+`docker compose up -d --build` tự nộp toàn bộ `ddl.sql` lên Flink. SQL Client thoát sau khi nộp job; đó là bình thường. Kiểm tra log bằng `docker compose logs sql-client` và trạng thái job tại http://localhost:8081.
 
 ---
 
@@ -107,12 +104,12 @@ cd part3
    python part3\pipeline\market_producer.py
    ```
 
-3. **Nộp job Flink SQL** *(tại thư mục `part3/`)*:
+3. **Theo dõi job Flink SQL** *(đã tự được nộp khi khởi động Docker)*:
    ```powershell
-   docker compose run --rm sql-client -f /opt/flink/ddl.sql
+   docker compose logs sql-client
    ```
 
-Sau đó mở **Flink UI** (http://localhost:8081) và **Redpanda Console** (http://localhost:8080) để xem tín hiệu chảy ra topic `trading-signals`.
+Muốn nộp lại toàn bộ DDL thủ công, chạy `docker compose run --rm sql-client` (không thêm `-f` vì lệnh đã được cấu hình trong service). Mở **Flink UI** (http://localhost:8081) và **Redpanda Console** (http://localhost:8080) để kiểm tra job và topic `trading-signals`.
 
 ---
 
