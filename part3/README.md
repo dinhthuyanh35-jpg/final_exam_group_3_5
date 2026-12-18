@@ -60,4 +60,18 @@ khởi động docker
 
     Chạy SQL client:  docker compose run sql-client.
 
+
+Update
+Trình tự chạy thử toàn bộ luồng:
+Bật Docker (tại thư mục part3/):
+powershell
+docker compose up -d --build
+Chạy 2 Producer (ở 2 terminal riêng, đã bật .venv):
+powershell
+python part3\pipeline\price_producer.py
+python part3\pipeline\market_producer.py
+Nộp job Flink SQL (tại part3/):
+powershell
+docker compose run --rm sql-client -f /opt/flink/ddl.sql
+Sau đó mở Flink UI (http://localhost:8081) và Redpanda Console (http://localhost:8080) để xem tín hiệu chảy ra topic trading-signals.
     
