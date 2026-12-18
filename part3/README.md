@@ -54,40 +54,31 @@ cd part3
    model.save_pretrained(FP32_DIR)
    tokenizer.save_pretrained(INT8_DIR)
 
-   quantizer = ORTQuantizer.from_pretrained(FP32_DIR)
-   qconfig = AutoQuantizationConfig.avx2(is_static=False, per_channel=False)
-   quantizer.quantize(save_dir=INT8_DIR, quantization_config=qconfig)
-   print("Đã xuất xong model ONNX INT8 tại:", INT8_DIR)
-   ```
+    quantizer = ORTQuantizer.from_pretrained(FP32_DIR)
+    qconfig = AutoQuantizationConfig.avx2(is_static=False, per_channel=False)
+    quantizer.quantize(save_dir=INT8_DIR, quantization_config=qconfig)
+    print("Đã xuất xong model ONNX INT8 tại:", INT8_DIR)
 
-3. Sau đó chạy file *(với điều kiện đã cài thư viện, đang dùng môi trường ảo và đang ở thư mục `part3` bằng lệnh `cd part3`)*:
-   ```powershell
-   python build_onnx_int8.py
-   ```
-   Lệnh này sẽ tạo thư mục `models/finbert_int8/` *(chạy xong có thể xóa thư mục `finbert_fp32` cho nhẹ ổ)*.
+        '''
+    
+    Sau đó chạy file (với điều kiện đã cài thưu viện, đang dùng thư viện ảo, đang ở thư mục part3 (cd part3))
 
----
+    Nhập terminal : python build_onnx_int8.py
 
-## 5. Quy luật tính chỉ số cảm xúc
-
-> *(TODO: viết 1 chút về quy luật tính chỉ số cảm xúc — xem trong docs)*
+Chạy file build_onnx_int8.py để tạo thư mục models/finbert_int8/ (xong có thể xóa thư mục finbert_fp32 cho nhẹ ổ):
 
 ---
 
-## 6. Chạy Docker
+# viết 1 chút về quy luật tính chỉ số cảm xúc. (trong docs)
 
-- **Khởi động Docker:**
-  ```powershell
-  docker compose up -d --build
-  ```
-- **Kiểm tra trạng thái Docker:**
-  ```powershell
-  docker ps
-  ```
-- **Truy cập giao diện:**
-  - Redpanda: http://localhost:8080
-  - Flink Web: http://localhost:8081
-- **Chạy SQL Client:**
-  ```powershell
-  docker compose run sql-client
-  ```
+-- chay docker
+khởi động docker 
+    docker compose up -d --build
+
+    checking docker status: docker ps
+    access to redpanda: http://localhost:8080
+    access to flink web: http://localhost:8081
+
+    Chạy SQL client:  docker compose run sql-client.
+
+    
