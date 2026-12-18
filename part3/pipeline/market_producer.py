@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import json
 import os
+import re
 import time
 
 import numpy as np
@@ -26,6 +27,22 @@ RAW_SYMBOLS = [s.strip() for s in os.getenv("SYMBOLS", "").split(",") if s.strip
 # Map mã gốc từ News API ("BTC") -> mã chuẩn của Flink crypto_prices ("BTC/USD")
 BASE_TO_PAIR = {s.split("/")[0].upper(): s for s in RAW_SYMBOLS}
 NEWS_SYMBOLS = ",".join(BASE_TO_PAIR.keys())
+
+# Alpaca gắn symbol theo mã chứng khoán, nên BTC/SOL có thể trỏ tới doanh nghiệp
+# không liên quan crypto. Chỉ nhận bài có tên tài sản rõ ràng, hoặc ticker đi kèm
+# ngữ cảnh crypto trong headline/summary.
+ASSET_NAME_PATTERNS = {
+    "BTC": re.compile(r"\bbitcoin\b", re.IGNORECASE),
+    "ETH": re.compile(r"\b(?:ethereum|ether)\b", re.IGNORECASE),
+    "SOL": re.compile(r"\bsolana\b", re.IGNORECASE),
+    "DOGE": re.compile(r"\bdogecoin\b", re.IGNORECASE),
+    "XRP": re.compile(r"\bripple\b", re.IGNORECASE),
+}
+CRYPTO_CONTEXT_PATTERN = re.compile(
+    r"\b(?:crypto(?:currency)?|blockchain|token|coin|wallet|exchange|"
+    r"on[- ]chain|digital currency|mining|defi)\b",
+    re.IGNORECASE,
+)
 
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 NEWS_TOPIC = os.getenv("NEWS_TOPIC", "market-news")
@@ -91,6 +108,18 @@ def on_delivery(err, msg):
         print(f"[Kafka ERROR] Gửi thất bại: {err}")
 
 
+def is_crypto_relevant(pair_symbol: str, text: str) -> bool:
+    """Reject stock/company news whose ticker happens to match a crypto symbol."""
+    base_symbol = pair_symbol.split("/")[0].upper()
+    if ASSET_NAME_PATTERNS.get(base_symbol, re.compile(r"(?!)")).search(text):
+        return True
+
+    ticker_pattern = re.compile(rf"\b{re.escape(base_symbol)}\b", re.IGNORECASE)
+    return bool(
+        ticker_pattern.search(text) and CRYPTO_CONTEXT_PATTERN.search(text)
+    )
+
+
 # --- 4. Lấy tin tức từ Alpaca (không tạo DataFrame để tiết kiệm RAM) ---
 def fetch_news_items(
     client: NewsClient,
@@ -137,12 +166,25 @@ def stream_news():
                     if item.id in seen_set:
                         continue
 
+                    # Đánh dấu cả tin không liên quan để không xử lý lại ở lần poll sau.
+                    seen_set.add(item.id)
+                    seen_order.append(item.id)
+                    if len(seen_order) > MAX_SEEN_IDS:
+                        seen_set.discard(seen_order.popleft())
+                    if last_created_at is None or item.created_at > last_created_at:
+                        last_created_at = item.created_at
+
+                    article_text = f"{item.headline or ''}. {item.summary or ''}"
+
                     # Map các mã trong bài báo về định dạng cặp chuẩn (vd: "BTC" -> "BTC/USD")
                     matched_pairs = list(
                         dict.fromkeys(
                             BASE_TO_PAIR[sym.split("/")[0].upper()]
                             for sym in (item.symbols or [])
                             if sym.split("/")[0].upper() in BASE_TO_PAIR
+                            and is_crypto_relevant(
+                                BASE_TO_PAIR[sym.split("/")[0].upper()], article_text
+                            )
                         )
                     )
                     if not matched_pairs:
@@ -180,15 +222,6 @@ def stream_news():
                             f"{sentiment['sentiment_label']} ({sentiment['sentiment_score']:+.4f}) "
                             f"| {item.headline[:60]}"
                         )
-
-                    # Cập nhật bộ lọc trùng có giới hạn bộ nhớ
-                    seen_set.add(item.id)
-                    seen_order.append(item.id)
-                    if len(seen_order) > MAX_SEEN_IDS:
-                        seen_set.discard(seen_order.popleft())
-
-                    if last_created_at is None or item.created_at > last_created_at:
-                        last_created_at = item.created_at
 
                 if sent_count > 0:
                     producer.flush(timeout=5)

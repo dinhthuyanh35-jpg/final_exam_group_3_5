@@ -27,7 +27,7 @@ SIGNALS_TOPIC = os.getenv("SIGNALS_TOPIC", "trading_signals")
 CONSUMER_GROUP = os.getenv("SIGNAL_CONSUMER_GROUP", "signal-handler-group")
 
 # Cấu hình quản trị rủi ro (có thể ghi đè trong part3/config/.env)
-ORDER_NOTIONAL_USD = float(os.getenv("ORDER_NOTIONAL_USD", "100"))
+ORDER_NOTIONAL_USD = float(os.getenv("ORDER_NOTIONAL_USD", "1000"))
 COOLDOWN_SECONDS = int(os.getenv("TRADE_COOLDOWN_SECONDS", "300"))
 MAX_SIGNAL_AGE_SECONDS = int(os.getenv("MAX_SIGNAL_AGE_SECONDS", "300"))
 DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
