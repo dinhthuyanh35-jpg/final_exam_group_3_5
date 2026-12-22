@@ -68,9 +68,52 @@ cd part3
 
 ---
 
-## 5. Quy luật tính chỉ số cảm xúc
+## 5. Bản chất chấm điểm cảm xúc (FinBERT) & Quản trị rủi ro
 
-> *(viết 1 chút về quy luật tính chỉ số cảm xúc — trong docs)*
+### 5.1. Thu thập tin tức đa nguồn (`market_producer.py`)
+Để tránh thiếu tin khi chỉ dùng 1 nguồn, hệ thống thu thập đồng thời từ **3 nguồn tin tiếng Anh** (đều miễn phí):
+- **Alpaca News API** (`source = "alpaca"` / `"benzinga"`): lọc ngữ cảnh crypto chặt để loại tin chứng khoán trùng mã.
+- **Cointelegraph RSS** (`source = "cointelegraph"`): nguồn RSS công khai, không cần API key.
+- **Decrypt RSS** (`source = "decrypt"`): nguồn RSS công khai, không cần API key.
+
+Mỗi bài báo được ánh xạ về đúng 5 mã chuẩn (`BTC/USD`, `ETH/USD`, `SOL/USD`, `DOGE/USD`, `XRP/USD`), tách thành từng gói tin riêng kèm `news_id = "{source}_{id}_{base}"` chống trùng rồi đẩy vào topic `market-news`.
+
+### 5.2. Cách tính điểm cảm xúc & quyết định nhãn (`POSITIVE` / `NEGATIVE` / `NEUTRAL`)
+Model **`ProsusAI/finbert`** (lượng tử hóa **ONNX INT8**, chạy offline trên CPU) nhận đầu vào là `headline + summary` (tối đa 128 token) và xuất ra 3 giá trị điểm thô (*logits*) $(z_{\text{pos}}, z_{\text{neg}}, z_{\text{neu}})$:
+
+1. **Chuyển `logits` sang xác suất bằng hàm Softmax** (tổng 3 xác suất bằng `1.0`):
+   $$P(c_i) = \frac{e^{z_i - \max(z)}}{\sum_j e^{z_j - \max(z)}}$$
+2. **Cách quyết định nhãn (`sentiment_label`):**
+   - Chọn **nhãn có xác suất cao nhất** ($\arg\max$ trong 3 lớp `positive`, `negative`, `neutral`), viết hoa thành `POSITIVE`, `NEGATIVE`, hoặc `NEUTRAL`.
+   - *Ví dụ:* Nếu `P(pos) = 0.25`, `P(neg) = 0.05`, `P(neu) = 0.70` $\rightarrow$ nhãn là **`NEUTRAL`** (vì `0.70` lớn nhất).
+3. **Cách tính hệ số cảm xúc tổng hợp (`sentiment_score`):**
+   $$\text{sentiment\_score} = \text{round}\big(P(\text{positive}) - P(\text{negative}),\ 4\big)$$
+   - Giá trị nằm trong đoạn **`[-1.0, +1.0]`**:
+     - Gần **`+1.0`**: tin rất tích cực (*bullish*).
+     - Gần **`0.0`**: tin trung tính (hoặc xác suất tích cực và tiêu cực cân bằng nhau).
+     - Gần **`-1.0`**: tin rất tiêu cực (*bearish*).
+   - *Lưu ý:* Một bài báo vẫn có thể mang nhãn `NEUTRAL` (VD `P(neu)=0.60`, `P(pos)=0.35`, `P(neg)=0.05`) nhưng có `sentiment_score = +0.30` — giúp lưu lại mức độ nghiêng tích cực/tiêu cực mượt hơn thay vì chỉ có 3 mức rời rạc.
+
+### 5.3. Cách sử dụng cảm xúc trong Flink (`ddl.sql`) — Risk Gate
+- Flink tính trung bình trượt `sentiment_score` trong **6 giờ gần nhất** theo từng mã (`avg_sentiment`). Nếu quá 6 giờ không có tin mới, điểm tự trả về `0.0` (trung lập).
+- **Lớp 1 (Tín hiệu từ giá):**
+  - `close > sma_20` và `rsi_14 < 70` $\rightarrow$ xét `BUY`.
+  - `close < sma_20` và `rsi_14 > 30` $\rightarrow$ xét `SELL`.
+- **Lớp 2 (Điểm chặn rủi ro FinBERT, ngưỡng ±0.30):**
+  - Giá xét `BUY` nhưng `avg_sentiment <= -0.30` $\rightarrow$ chặn về `HOLD`.
+  - Giá xét `SELL` nhưng `avg_sentiment >= +0.30` $\rightarrow$ chặn về `HOLD`.
+
+### 5.4. Quản trị rủi ro khi đặt lệnh (`signal_handler.py`)
+Flink chỉ phát tín hiệu thị trường (`BUY`/`SELL`/`HOLD`); tầng `signal_handler.py` giữ kết nối trực tiếp với **Alpaca Paper Trading** và áp dụng 3 lớp kiểm soát trước khi đặt lệnh:
+1. **Lớp 1 — Trạng thái vị thế & Chống giật lệnh:** Chặn mua đúp khi đã có vị thế mở, bỏ qua tín hiệu cũ quá `300s`, nghỉ cooldown `300s` giữa 2 lần giao dịch cùng mã.
+2. **Lớp 2 — Định cỡ vị thế theo rủi ro (*Risk-Based Position Sizing*):**
+   $$\text{Notional} = \min\left(\frac{\text{Equity} \times 0.2\%}{\text{SL\%}} \times m(\text{sent}),\ \text{Equity} \times 10\%\right)$$
+   - `SL%` đặt theo độ biến động từng đồng: `BTC/USD`, `ETH/USD` (`2%`); `SOL/USD`, `XRP/USD` (`3%`); `DOGE/USD` (`4%`).
+   - Hệ số co giãn theo cảm xúc $m(\text{sent}) = \text{clip}(1.0 + 0.35 \cdot \text{avg\_sentiment},\ 0.60,\ 1.25)$.
+3. **Lớp 4 — Thoát lệnh chủ động (*Active Exit*, kiểm tra trên mọi bản ghi kể cả `HOLD`):**
+   - **Hard Stop-Loss:** Đóng vị thế ngay khi lỗ chạm `-SL%` từ `avg_entry_price` (tránh kẹt lệnh khi giá sập kéo `RSI < 30`).
+   - **Trailing Stop:** Khi lãi đạt đỉnh $\ge +1.5\%$ rồi tụt $\ge 1.0\%$ từ đỉnh $\rightarrow$ chốt lời bảo vệ lãi.
+   - **Event Stop:** Khi đang cầm vị thế mà `avg_sentiment <= -0.50` $\rightarrow$ đóng vị thế khẩn cấp.
 
 ---
 
