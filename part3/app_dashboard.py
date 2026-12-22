@@ -1,543 +1,477 @@
 """
-Dashboard Streamlit: giá crypto gần thời gian thực + cảm xúc tin tức FinBERT + tín hiệu Flink.
+Crypto Market Explorer — Professional Financial Analytics Dashboard (Light Mode).
 
-Đọc trực tiếp từ Redpanda (Kafka) 3 topic:
-  - crypto-prices   : symbol, ts, open, high, low, close, volume, source
-  - market-news     : news_id, symbol, ts, headline, source, sentiment_score, sentiment_label
-  - trading-signals : symbol, signal_time, close_price, sma_20, rsi_14, avg_sentiment, signal
+Luồng dữ liệu (giữ nguyên):
+  Alpaca Crypto API -> pipeline/price_producer.py -> Redpanda (crypto-prices)
+    -> Apache Flink, cửa sổ TUMBLE 1 phút (ddl.sql) -> Redpanda (market-metrics-1m)
+    -> Streamlit (file này)
 
-Chạy (trong thư mục part3, đã bật .venv):
+Chạy trong thư mục part3 (đã kích hoạt ..\\.venv):
     streamlit run app_dashboard.py
 """
-from datetime import timedelta, timezone
-from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-import json
-import os
-import time
-import uuid
-
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
-from confluent_kafka import Consumer, TopicPartition
-from dotenv import load_dotenv
-from plotly.subplots import make_subplots
 
-# ----------------------------------------------------------------------------
-# Cấu hình
-# ----------------------------------------------------------------------------
-load_dotenv(Path(__file__).resolve().parent / "config" / ".env")
-
-BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9093")
-PRICES_TOPIC = os.getenv("PRICES_TOPIC", "crypto-prices")
-NEWS_TOPIC = os.getenv("NEWS_TOPIC", "market-news")
-SIGNALS_TOPIC = os.getenv("SIGNALS_TOPIC", "trading-signals")
-SYMBOLS = [
-    s.strip()
-    for s in os.getenv(
-        "SYMBOLS", "BTC/USD,ETH/USD,SOL/USD,DOGE/USD,XRP/USD"
-    ).split(",")
-    if s.strip()
-] or ["BTC/USD", "ETH/USD", "SOL/USD", "DOGE/USD", "XRP/USD"]
-
-try:
-    LOCAL_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
-except ZoneInfoNotFoundError:
-    # Dự phòng trên Windows nếu chưa cài gói tzdata
-    LOCAL_TZ = timezone(timedelta(hours=7))
-
-COLOR = {
-    "up": "#26a69a",
-    "down": "#ef5350",
-    "sma": "#f5a623",
-    "rsi": "#7e57c2",
-    "sent": "#29b6f6",
-    "grid": "rgba(128,128,128,0.22)",
-}
-SIGNAL_COLOR = {"BUY": "#26a69a", "SELL": "#ef5350", "HOLD": "#9e9e9e"}
-LABEL_COLOR = {"POSITIVE": "#26a69a", "NEGATIVE": "#ef5350", "NEUTRAL": "#9e9e9e"}
-SIGNAL_BADGE = {"BUY": "🟢 BUY", "SELL": "🔴 SELL", "HOLD": "⚪ HOLD"}
-LABEL_BADGE = {"POSITIVE": "🟢 POSITIVE", "NEGATIVE": "🔴 NEGATIVE", "NEUTRAL": "⚪ NEUTRAL"}
-
-
-def fmt_price(value: float) -> str:
-    """Định dạng giá linh hoạt theo độ lớn (BTC 2 số lẻ, DOGE/XRP 4 số lẻ)."""
-    if pd.isna(value):
-        return "—"
-    return f"{value:,.2f}" if abs(value) >= 100 else f"{value:,.4f}"
-
-
-# ----------------------------------------------------------------------------
-# Đọc dữ liệu từ Redpanda / Kafka
-# ----------------------------------------------------------------------------
-def read_topic(topic: str, max_messages: int = 3000, timeout_s: float = 8.0) -> list[dict]:
-    """Đọc tối đa max_messages tin cuối trên mỗi partition của topic."""
-    consumer = Consumer(
-        {
-            "bootstrap.servers": BOOTSTRAP,
-            "group.id": f"dashboard-{uuid.uuid4().hex[:8]}",
-            "enable.auto.commit": False,
-            "auto.offset.reset": "earliest",
-            "socket.timeout.ms": 3000,
-            "session.timeout.ms": 6000,
-        }
-    )
-    rows: list[dict] = []
-    try:
-        meta = consumer.list_topics(topic, timeout=4.0)
-        topic_meta = meta.topics.get(topic)
-        if topic_meta is None or topic_meta.error is not None:
-            return rows
-
-        assignments = []
-        remaining = 0
-        for partition_id in topic_meta.partitions:
-            lo, hi = consumer.get_watermark_offsets(
-                TopicPartition(topic, partition_id), timeout=4.0
-            )
-            start = max(lo, hi - max_messages)
-            if hi > start:
-                assignments.append(TopicPartition(topic, partition_id, start))
-                remaining += hi - start
-
-        if not assignments:
-            return rows
-
-        consumer.assign(assignments)
-        deadline = time.time() + timeout_s
-        while remaining > 0 and time.time() < deadline:
-            msg = consumer.poll(0.4)
-            if msg is None:
-                continue
-            if msg.error():
-                continue
-            remaining -= 1
-            try:
-                payload = json.loads(msg.value().decode("utf-8"))
-                if isinstance(payload, dict):
-                    rows.append(payload)
-            except (ValueError, UnicodeDecodeError, AttributeError):
-                continue
-    finally:
-        consumer.close()
-    return rows
-
-
-def _coerce_numeric(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    for col in cols:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
-
-
-@st.cache_data(ttl=5, show_spinner=False)
-def load_all(max_messages: int = 3000):
-    """Đọc 3 topic và chuẩn hóa thành 3 DataFrame theo giờ Việt Nam (UTC+7)."""
-    errors: dict[str, str] = {}
-
-    def safe(topic: str) -> list[dict]:
-        try:
-            return read_topic(topic, max_messages=max_messages)
-        except Exception as exc:  # noqa: BLE001
-            errors[topic] = str(exc)
-            return []
-
-    prices = pd.DataFrame(safe(PRICES_TOPIC))
-    news = pd.DataFrame(safe(NEWS_TOPIC))
-    signals = pd.DataFrame(safe(SIGNALS_TOPIC))
-
-    if not prices.empty and {"symbol", "ts", "open", "high", "low", "close"}.issubset(prices.columns):
-        prices = _coerce_numeric(prices, ["ts", "open", "high", "low", "close", "volume"])
-        prices["time"] = pd.to_datetime(prices["ts"], unit="ms", utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
-        prices = (
-            prices.dropna(subset=["symbol", "time", "open", "high", "low", "close"])
-            .sort_values("time")
-            .drop_duplicates(["symbol", "ts"], keep="last")
-            .reset_index(drop=True)
-        )
-    else:
-        prices = pd.DataFrame()
-
-    if not news.empty and {"symbol", "ts", "headline", "sentiment_score", "sentiment_label"}.issubset(news.columns):
-        news = _coerce_numeric(news, ["ts", "sentiment_score"])
-        news["time"] = pd.to_datetime(news["ts"], unit="ms", utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
-        news["sentiment_label"] = news["sentiment_label"].astype(str).str.upper()
-        dedup_cols = ["news_id", "symbol"] if "news_id" in news.columns else ["symbol", "ts", "headline"]
-        news = (
-            news.dropna(subset=["symbol", "time", "sentiment_score"])
-            .sort_values("time")
-            .drop_duplicates(dedup_cols, keep="last")
-            .reset_index(drop=True)
-        )
-    else:
-        news = pd.DataFrame()
-
-    if not signals.empty and {"symbol", "signal_time", "close_price", "sma_20", "rsi_14", "avg_sentiment", "signal"}.issubset(signals.columns):
-        signals = _coerce_numeric(signals, ["close_price", "sma_20", "rsi_14", "avg_sentiment"])
-        signals["time"] = pd.to_datetime(signals["signal_time"], utc=True, errors="coerce").dt.tz_convert(LOCAL_TZ)
-        signals["signal"] = signals["signal"].astype(str).str.upper()
-        signals = (
-            signals.dropna(subset=["symbol", "time"])
-            .sort_values("time")
-            .drop_duplicates(["symbol", "time"], keep="last")
-            .reset_index(drop=True)
-        )
-    else:
-        signals = pd.DataFrame()
-
-    return prices, news, signals, errors
-
-
-# ----------------------------------------------------------------------------
-# Biểu đồ Plotly
-# ----------------------------------------------------------------------------
-def price_chart(p: pd.DataFrame, s: pd.DataFrame) -> go.Figure:
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[0.68, 0.32],
-        vertical_spacing=0.07,
-        subplot_titles=("Giá (nến 1 phút) và SMA-20", "RSI-14"),
-    )
-
-    fig.add_trace(
-        go.Candlestick(
-            x=p["time"],
-            open=p["open"],
-            high=p["high"],
-            low=p["low"],
-            close=p["close"],
-            name="Giá (OHLC)",
-            increasing_line_color=COLOR["up"],
-            decreasing_line_color=COLOR["down"],
-        ),
-        row=1,
-        col=1,
-    )
-
-    if not s.empty:
-        fig.add_trace(
-            go.Scatter(
-                x=s["time"],
-                y=s["sma_20"],
-                name="SMA-20",
-                line=dict(color=COLOR["sma"], width=2),
-            ),
-            row=1,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=s["time"],
-                y=s["rsi_14"],
-                name="RSI-14",
-                line=dict(color=COLOR["rsi"], width=2),
-            ),
-            row=2,
-            col=1,
-        )
-        for level, label in ((30, "Quá bán (30)"), (70, "Quá mua (70)")):
-            fig.add_hline(
-                y=level,
-                line_dash="dot",
-                line_color=COLOR["grid"],
-                annotation_text=label,
-                annotation_position="top left",
-                row=2,
-                col=1,
-            )
-
-        for sig_name, marker_symbol in (("BUY", "triangle-up"), ("SELL", "triangle-down")):
-            m = s[s["signal"] == sig_name]
-            if not m.empty:
-                fig.add_trace(
-                    go.Scatter(
-                        x=m["time"],
-                        y=m["close_price"],
-                        mode="markers",
-                        name=sig_name,
-                        marker=dict(
-                            symbol=marker_symbol,
-                            size=11,
-                            color=SIGNAL_COLOR[sig_name],
-                            line=dict(width=1, color="white"),
-                        ),
-                        hovertemplate=(
-                            f"{sig_name}<br>"
-                            "Giá: %{y:.4f}<br>"
-                            "Thời gian: %{x|%d/%m %H:%M}<extra></extra>"
-                        ),
-                    ),
-                    row=1,
-                    col=1,
-                )
-
-    fig.update_layout(
-        height=560,
-        margin=dict(l=10, r=10, t=42, b=10),
-        xaxis_rangeslider_visible=False,
-        legend=dict(orientation="h", y=1.09),
-        hovermode="x unified",
-    )
-    fig.update_yaxes(range=[0, 100], row=2, col=1)
-    fig.update_xaxes(gridcolor=COLOR["grid"])
-    fig.update_yaxes(gridcolor=COLOR["grid"])
-    return fig
-
-
-def sentiment_chart(n: pd.DataFrame, s: pd.DataFrame) -> go.Figure:
-    fig = go.Figure()
-
-    if not n.empty:
-        fig.add_trace(
-            go.Scatter(
-                x=n["time"],
-                y=n["sentiment_score"],
-                mode="markers",
-                name="Điểm từng tin",
-                marker=dict(
-                    size=10,
-                    color=[LABEL_COLOR.get(x, "#9e9e9e") for x in n["sentiment_label"]],
-                    line=dict(width=1, color="white"),
-                ),
-                text=n["headline"],
-                customdata=n["sentiment_label"],
-                hovertemplate=(
-                    "<b>%{text}</b><br>"
-                    "Nhãn: %{customdata}<br>"
-                    "Điểm: %{y:+.4f}<br>"
-                    "Giờ: %{x|%d/%m %H:%M}<extra></extra>"
-                ),
-            )
-        )
-
-    if not s.empty:
-        fig.add_trace(
-            go.Scatter(
-                x=s["time"],
-                y=s["avg_sentiment"],
-                name="Trung bình 6 giờ (Flink)",
-                line=dict(color=COLOR["sent"], width=2, shape="hv"),
-            )
-        )
-
-    fig.add_hline(y=0.0, line_color=COLOR["grid"], line_width=1)
-    for level, text in ((0.30, "Ngưỡng chặn SELL (+0.30)"), (-0.30, "Ngưỡng chặn BUY (-0.30)")):
-        fig.add_hline(
-            y=level,
-            line_dash="dot",
-            line_color=COLOR["grid"],
-            annotation_text=text,
-            annotation_position="top left",
-        )
-
-    fig.update_layout(
-        height=340,
-        margin=dict(l=10, r=10, t=12, b=10),
-        yaxis=dict(range=[-1.05, 1.05], title="Điểm cảm xúc"),
-        legend=dict(orientation="h", y=1.13),
-    )
-    fig.update_xaxes(gridcolor=COLOR["grid"])
-    fig.update_yaxes(gridcolor=COLOR["grid"])
-    return fig
-
-
-def build_overview_table(prices: pd.DataFrame, signals: pd.DataFrame) -> pd.DataFrame:
-    """Tạo bảng tóm tắt trạng thái hiện tại của toàn bộ 5 mã crypto."""
-    rows = []
-    for sym in SYMBOLS:
-        p = prices[prices["symbol"] == sym] if not prices.empty else pd.DataFrame()
-        s = signals[signals["symbol"] == sym] if not signals.empty else pd.DataFrame()
-
-        price_val = float(p.iloc[-1]["close"]) if not p.empty else None
-        change_pct = None
-        if len(p) > 1 and pd.notna(p.iloc[-2]["close"]) and p.iloc[-2]["close"] != 0:
-            change_pct = (p.iloc[-1]["close"] / p.iloc[-2]["close"] - 1) * 100
-
-        rsi_val = float(s.iloc[-1]["rsi_14"]) if not s.empty and pd.notna(s.iloc[-1]["rsi_14"]) else None
-        sent_val = float(s.iloc[-1]["avg_sentiment"]) if not s.empty and pd.notna(s.iloc[-1]["avg_sentiment"]) else None
-        sig_val = s.iloc[-1]["signal"] if not s.empty else None
-
-        rows.append(
-            {
-                "Mã": sym,
-                "Giá (USD)": fmt_price(price_val) if price_val is not None else "—",
-                "Thay đổi 1p (%)": round(change_pct, 3) if change_pct is not None else None,
-                "RSI-14": round(rsi_val, 1) if rsi_val is not None else None,
-                "Cảm xúc 6h": round(sent_val, 3) if sent_val is not None else None,
-                "Tín hiệu": SIGNAL_BADGE.get(sig_val, "—") if sig_val else "—",
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-# ----------------------------------------------------------------------------
-# Giao diện Streamlit
-# ----------------------------------------------------------------------------
-st.set_page_config(page_title="Crypto + Cảm xúc tin tức", layout="wide")
-st.title("Giá crypto gần thời gian thực và cảm xúc tin tức")
-st.caption(
-    "Nguồn: Alpaca API → Redpanda → Apache Flink (SMA-20, RSI-14, chặn rủi ro theo cảm xúc "
-    "FinBERT). Giờ hiển thị: Việt Nam (UTC+7)."
+from explorer.analytics import (
+    FLAT_THRESHOLD_PCT,
+    build_comparison_series,
+    compute_market_pulse,
+    compute_overview,
+    compute_system_health,
+    detect_market_anomalies,
+    filter_common_window,
+    select_price_frame,
+)
+from explorer.charts import build_anomaly_chart, build_comparison_chart, build_price_chart
+from explorer.config import (
+    BOOTSTRAP_SERVERS,
+    EXPECTED_FLINK_JOB,
+    FLINK_UI_URL,
+    METRICS_TOPIC,
+    MIN_ANOMALY_HISTORY,
+    PALETTE,
+    PRICES_TOPIC,
+    STALE_DATA_SECONDS,
+    SYMBOLS,
+    TIMEFRAME_OPTIONS,
+    fmt_duration_s,
+    fmt_pct,
+    fmt_price,
+    fmt_usd,
+)
+from explorer.data_source import fetch_explorer_snapshot
+from explorer.ui import (
+    get_base_css,
+    render_activity_item,
+    render_header,
+    render_kpi_card,
+    render_market_pulse_card,
 )
 
+st.set_page_config(
+    page_title="Crypto Market Explorer",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+st.markdown(get_base_css(), unsafe_allow_html=True)
+
+
+@st.cache_data(ttl=5, show_spinner="Đang tải dữ liệu thị trường từ Redpanda...")
+def load_snapshot():
+    return fetch_explorer_snapshot()
+
+
+def fmt_time(ts, pattern: str = "%d/%m %H:%M") -> str:
+    return ts.strftime(pattern) if ts is not None and pd.notna(ts) else "—"
+
+
+def _style_change_col(val):
+    if pd.isna(val):
+        return f"color: {PALETTE['muted']};"
+    if val > FLAT_THRESHOLD_PCT:
+        return f"color: {PALETTE['up']}; font-weight: 600;"
+    if val < -FLAT_THRESHOLD_PCT:
+        return f"color: {PALETTE['down']}; font-weight: 600;"
+    return f"color: {PALETTE['muted']};"
+
+
+# ----------------------------------------------------------------------------
+# Sidebar — Điều khiển tập trung (ngoài fragment để giữ state ổn định)
+# ----------------------------------------------------------------------------
 with st.sidebar:
-    st.header("Tùy chọn")
-    symbol = st.selectbox("Mã crypto", SYMBOLS)
-    auto = st.checkbox("Tự làm mới", value=True)
-    interval = st.slider("Chu kỳ làm mới (giây)", 5, 60, 15)
-    max_bars = st.slider("Số nến hiển thị gần nhất", 30, 300, 120, step=10)
-    if st.button("Làm mới ngay", width="stretch"):
+    st.markdown(f"<div class='cme-title' style='margin-bottom:0.2rem;'>Bảng điều khiển</div>", unsafe_allow_html=True)
+    st.caption("Bộ lọc áp dụng cho toàn bộ không gian phân tích.")
+
+    selected_symbol = st.selectbox("Coin trọng tâm (Price Explorer)", SYMBOLS, key="pe_symbol")
+    window_label = st.selectbox("Khoảng thời gian", list(TIMEFRAME_OPTIONS), index=2, key="ctrl_window_label")
+
+    st.divider()
+    st.markdown("**Biểu đồ & Chỉ báo**")
+    candles = st.toggle("Biểu đồ nến (Candlestick)", value=True, key="pe_candles")
+    show_vol = st.toggle("Hiển thị Volume", value=True, key="pe_vol")
+    show_sma = st.toggle("SMA-20", value=True, key="pe_sma")
+    show_rsi = st.toggle("RSI-14", value=True, key="pe_rsi")
+
+    st.divider()
+    st.markdown("**Làm mới dữ liệu**")
+    auto_refresh = st.toggle("Tự động làm mới", value=True, key="ctrl_auto_refresh")
+    refresh_s = st.slider("Chu kỳ làm mới UI (giây)", 10, 120, 30, 5, key="ctrl_refresh_s")
+    if st.button("Làm mới ngay", width="stretch", key="ctrl_refresh_now"):
         st.cache_data.clear()
         st.rerun()
-    st.divider()
-    st.caption(f"Redpanda: `{BOOTSTRAP}`")
-    st.caption(f"Topics: `{PRICES_TOPIC}`, `{NEWS_TOPIC}`, `{SIGNALS_TOPIC}`")
+    st.caption("Làm mới UI ≠ tần suất dữ liệu. Pipeline hiện tổng hợp nến **1 phút**.")
 
-prices, news, signals, errors = load_all()
+    sys_sidebar_slot = st.empty()
 
-for topic, msg in errors.items():
-    st.error(f"Không đọc được topic '{topic}': {msg}")
-if prices.empty and not errors:
-    st.warning(
-        f"Chưa có dữ liệu trong `{PRICES_TOPIC}`. Hãy chắc chắn Docker đang chạy và bật `price_producer.py`."
+
+def _render_dashboard_body(
+    selected_window_label: str,
+    focus_symbol: str,
+    use_candles: bool,
+    use_vol: bool,
+    use_sma: bool,
+    use_rsi: bool,
+) -> None:
+    snapshot = load_snapshot()
+    market_df, data_mode = select_price_frame(snapshot["prices"], snapshot["metrics"])
+    health = compute_system_health(snapshot, SYMBOLS)
+    window_df, win_start, win_end = filter_common_window(
+        market_df, TIMEFRAME_OPTIONS[selected_window_label]
     )
+    overview, base_ts = compute_overview(window_df, SYMBOLS)
+    pulse = compute_market_pulse(overview, selected_window_label)
 
-# --- Khối 1: Tổng quan 5 mã crypto ---
-if not prices.empty or not signals.empty:
-    with st.expander("Tổng quan 5 mã crypto", expanded=True):
-        st.dataframe(
-            build_overview_table(prices, signals),
-            hide_index=True,
-            width="stretch",
-            column_config={
-                "Thay đổi 1p (%)": st.column_config.NumberColumn(format="%+.3f%%"),
-                "RSI-14": st.column_config.NumberColumn(format="%.1f"),
-                "Cảm xúc 6h": st.column_config.NumberColumn(format="%+.3f"),
-            },
-        )
-
-# --- Khối 2: Thẻ KPI nhanh cho mã đang chọn ---
-p_sym = prices[prices["symbol"] == symbol].tail(max_bars) if not prices.empty else pd.DataFrame()
-s_sym = signals[signals["symbol"] == symbol] if not signals.empty else pd.DataFrame()
-if not p_sym.empty and not s_sym.empty:
-    s_chart = s_sym[s_sym["time"] >= p_sym["time"].min()]
-else:
-    s_chart = s_sym
-n_sym = news[news["symbol"] == symbol] if not news.empty else pd.DataFrame()
-
-c1, c2, c3, c4 = st.columns(4)
-if not p_sym.empty:
-    last = p_sym.iloc[-1]
-    delta = None
-    if len(p_sym) > 1 and pd.notna(p_sym.iloc[-2]["close"]) and p_sym.iloc[-2]["close"] != 0:
-        delta = f"{(last['close'] / p_sym.iloc[-2]['close'] - 1) * 100:+.3f}%"
-    c1.metric(f"Giá mới nhất ({symbol})", f"${fmt_price(last['close'])}", delta)
-else:
-    c1.metric(f"Giá mới nhất ({symbol})", "—")
-
-if not s_sym.empty:
-    ls = s_sym.iloc[-1]
-    rsi_txt = f"{ls['rsi_14']:.1f}" if pd.notna(ls["rsi_14"]) else "—"
-    sent_txt = f"{ls['avg_sentiment']:+.3f}" if pd.notna(ls["avg_sentiment"]) else "—"
-    sig_txt = ls["signal"]
-    c2.metric("RSI-14", rsi_txt)
-    c3.metric("Cảm xúc TB 6 giờ", sent_txt)
-    c4.markdown(
-        f"**Tín hiệu hiện tại**<br>"
-        f"<span style='font-size:2rem;font-weight:700;color:{SIGNAL_COLOR.get(sig_txt, '#9e9e9e')}'>"
-        f"{sig_txt}</span>",
+    # Compact System Monitor ở cuối sidebar
+    rp_text = "Kết nối" if health["redpanda_online"] else "Mất kết nối"
+    fl_text = health["flink_job_state"]
+    sys_sidebar_slot.markdown(
+        f"""
+        <div class="cme-sys-box">
+          <div style="font-weight:700;color:{PALETTE['navy']};margin-bottom:0.25rem;">System Monitor</div>
+          <div class="cme-sys-row"><span>Redpanda</span><strong>{rp_text}</strong></div>
+          <div class="cme-sys-row"><span>Flink Job</span><strong>{fl_text}</strong></div>
+          <div class="cme-sys-row"><span>Nến cuối</span><span>{fmt_time(health['latest_price_time'], '%H:%M')} ({fmt_duration_s(health['price_age_s'])})</span></div>
+          <div class="cme-sys-row"><span>Độ trễ Flink</span><span>{fmt_duration_s(health['latency_s'])}</span></div>
+        </div>
+        """,
         unsafe_allow_html=True,
     )
-else:
-    c2.metric("RSI-14", "—")
-    c3.metric("Cảm xúc TB 6 giờ", "—")
-    c4.metric("Tín hiệu hiện tại", "—")
 
-# --- Khối 3: Biểu đồ giá + SMA-20 + RSI-14 ---
-st.subheader(f"Biểu đồ giá {symbol}")
-if p_sym.empty:
-    st.info("Chưa có nến 1 phút cho mã này.")
-else:
-    st.plotly_chart(price_chart(p_sym, s_chart), width="stretch")
+    # Header gọn, chuyên nghiệp
+    is_live = health["redpanda_online"] and health["flink_job_state"] == "RUNNING" and data_mode == "flink_1m"
+    status_label = "LIVE · CONNECTED" if is_live else ("CONNECTED · FALLBACK" if health["redpanda_online"] else "DISCONNECTED")
+    updated_str = fmt_time(health["latest_price_time"], "%d/%m %H:%M") + f" (UI {snapshot['fetched_at']:%H:%M:%S})"
+    st.markdown(render_header(is_live, status_label, updated_str, selected_window_label), unsafe_allow_html=True)
 
-# --- Khối 4: Cảm xúc tin tức (FinBERT) ---
-st.subheader(f"Cảm xúc tin tức {symbol}")
-if not n_sym.empty:
-    lbl_counts = n_sym["sentiment_label"].value_counts()
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Tích cực (POSITIVE)", int(lbl_counts.get("POSITIVE", 0)))
-    m2.metric("Trung tính (NEUTRAL)", int(lbl_counts.get("NEUTRAL", 0)))
-    m3.metric("Tiêu cực (NEGATIVE)", int(lbl_counts.get("NEGATIVE", 0)))
+    for w in health["warnings"]:
+        st.warning(w, icon="⚠️")
 
-left, right = st.columns([3, 2])
-with left:
-    if n_sym.empty and s_sym.empty:
-        st.info("Chưa có tin tức hoặc điểm cảm xúc cho mã này.")
-    else:
-        st.plotly_chart(sentiment_chart(n_sym, s_sym), width="stretch")
-with right:
-    if n_sym.empty:
-        st.info("Chưa có tin nào cho mã này. Producer tin tức poll 30 giây một lần.")
-    else:
-        view = n_sym.sort_values("time", ascending=False).head(15).copy()
-        view["Giờ"] = view["time"].dt.strftime("%d/%m %H:%M")
-        view["Nhãn"] = view["sentiment_label"].map(lambda x: LABEL_BADGE.get(x, x))
-        view = view.rename(columns={"headline": "Tiêu đề", "sentiment_score": "Điểm"})
-        st.dataframe(
-            view[["Giờ", "Tiêu đề", "Nhãn", "Điểm"]],
-            hide_index=True,
-            width="stretch",
-            height=340,
-            column_config={"Điểm": st.column_config.NumberColumn(format="%+.4f")},
+    if data_mode == "empty":
+        st.error(
+            f"Chưa có dữ liệu trong `{PRICES_TOPIC}` / `{METRICS_TOPIC}`. "
+            "Hãy kiểm tra Docker (Redpanda, Flink) và đảm bảo `pipeline/price_producer.py` đang chạy."
+        )
+        return
+
+    tab_a, tab_b, tab_c, tab_d, tab_e = st.tabs([
+        "Market Overview",
+        "Price Explorer",
+        "Market Comparison",
+        "Market Activity",
+        "System Monitor",
+    ])
+
+    # ========================================================================
+    # TAB A — MARKET OVERVIEW
+    # ========================================================================
+    with tab_a:
+        valid_ov = (
+            overview[overview["comparable"] & overview["change_pct"].notna()]
+            if "comparable" in overview.columns
+            else pd.DataFrame()
+        )
+        up_cnt = int((valid_ov["change_pct"] > FLAT_THRESHOLD_PCT).sum()) if not valid_ov.empty else 0
+        down_cnt = int((valid_ov["change_pct"] < -FLAT_THRESHOLD_PCT).sum()) if not valid_ov.empty else 0
+        tracked_cnt = int((overview["bars"] > 0).sum()) if "bars" in overview.columns else 0
+
+        notable_sym, notable_delta, notable_tone = "—", "Chưa đủ dữ liệu", "muted"
+        if not valid_ov.empty:
+            abs_idx = valid_ov["change_pct"].abs().idxmax()
+            notable_row = valid_ov.loc[abs_idx]
+            notable_sym = notable_row["symbol"]
+            notable_delta = fmt_pct(notable_row["change_pct"])
+            notable_tone = "up" if notable_row["change_pct"] > 0 else ("down" if notable_row["change_pct"] < 0 else "muted")
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.markdown(
+            render_kpi_card("Số coin theo dõi", f"{tracked_cnt} / {len(SYMBOLS)}", f"Cửa sổ: {selected_window_label}"),
+            unsafe_allow_html=True,
+        )
+        k2.markdown(
+            render_kpi_card("Coin tăng giá", str(up_cnt), f"Trên {len(valid_ov)} coin đủ dữ liệu", "up" if up_cnt > 0 else "muted"),
+            unsafe_allow_html=True,
+        )
+        k3.markdown(
+            render_kpi_card("Coin giảm giá", str(down_cnt), f"Trên {len(valid_ov)} coin đủ dữ liệu", "down" if down_cnt > 0 else "muted"),
+            unsafe_allow_html=True,
+        )
+        k4.markdown(
+            render_kpi_card("Biến động nổi bật", notable_sym, notable_delta, notable_tone),
+            unsafe_allow_html=True,
         )
 
-# --- Khối 5: Tín hiệu giao dịch (Flink) ---
-st.subheader("Tín hiệu giao dịch (Flink)")
-if signals.empty:
-    st.info(
-        f"Chưa có tín hiệu trong `{SIGNALS_TOPIC}`. Hãy kiểm tra Flink Web UI (http://localhost:8081) "
-        "và đảm bảo đã có đủ nến để tính SMA-20 / RSI-14."
-    )
-else:
-    counts = signals["signal"].value_counts()
-    k1, k2, k3 = st.columns(3)
-    k1.metric("BUY", int(counts.get("BUY", 0)))
-    k2.metric("SELL", int(counts.get("SELL", 0)))
-    k3.metric("HOLD", int(counts.get("HOLD", 0)))
+        pulse_note = (
+            f"Mốc so sánh chung: {fmt_time(base_ts)} → {fmt_time(win_end)} (UTC+7)."
+            if base_ts is not None and win_end is not None
+            else ""
+        )
+        st.markdown(
+            render_market_pulse_card(pulse["headline"], pulse["details"], pulse_note),
+            unsafe_allow_html=True,
+        )
 
-    tbl = signals.sort_values("time", ascending=False).head(20).copy()
-    tbl["Giờ"] = tbl["time"].dt.strftime("%d/%m %H:%M")
-    tbl["Tín hiệu"] = tbl["signal"].map(lambda x: SIGNAL_BADGE.get(x, x))
-    tbl = tbl.rename(
-        columns={
-            "symbol": "Mã",
-            "close_price": "Giá đóng",
-            "sma_20": "SMA-20",
-            "rsi_14": "RSI-14",
-            "avg_sentiment": "Cảm xúc",
-        }
-    )
-    st.dataframe(
-        tbl[["Giờ", "Mã", "Giá đóng", "SMA-20", "RSI-14", "Cảm xúc", "Tín hiệu"]],
-        hide_index=True,
-        width="stretch",
-        column_config={
-            "Giá đóng": st.column_config.NumberColumn(format="%.4f"),
-            "SMA-20": st.column_config.NumberColumn(format="%.4f"),
-            "RSI-14": st.column_config.NumberColumn(format="%.2f"),
-            "Cảm xúc": st.column_config.NumberColumn(format="%+.4f"),
-        },
-    )
+        st.markdown(f"<div class='cme-section-title'>Bảng thị trường ({selected_window_label})</div>", unsafe_allow_html=True)
+        if "last_price" in overview.columns:
+            tbl = pd.DataFrame({
+                "Symbol": overview["symbol"],
+                "Latest Price": overview["last_price"].map(fmt_price),
+                "Change (%)": overview["change_pct"],
+                "Volume (USD)": overview["quote_volume_usd"].map(fmt_usd),
+                "Latest Update": overview["last_time"].map(fmt_time),
+                "Status": overview["status"],
+            })
+            styled = tbl.style.map(_style_change_col, subset=["Change (%)"])
+            st.dataframe(
+                styled,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Change (%)": st.column_config.NumberColumn(format="%+.3f%%"),
+                },
+            )
+            if overview.get("gaps", pd.Series(dtype=int)).fillna(0).sum() > 0:
+                st.caption("Lưu ý: một số khoảng trống dữ liệu (> 3 phút) đã được loại khỏi phép tính biến động.")
 
-st.caption(
-    f"Cập nhật lúc {pd.Timestamp.now(tz=LOCAL_TZ):%H:%M:%S} · "
-    f"{len(prices)} nến, {len(news)} tin, {len(signals)} tín hiệu đã đọc."
+    # ========================================================================
+    # TAB B — PRICE EXPLORER
+    # ========================================================================
+    with tab_b:
+        coin = window_df[window_df["symbol"] == focus_symbol].sort_values("time")
+        available_tf = ["1 phút"] if data_mode in ("flink_1m", "raw_prices_fallback") else []
+
+        top_l, top_m, top_r = st.columns([2.2, 1.4, 2.4])
+        with top_l:
+            st.markdown(f"<div class='cme-section-title' style='margin-top:0;'>{focus_symbol} · Khám phá giá</div>", unsafe_allow_html=True)
+            st.caption(f"Khung tổng hợp: **{available_tf[0] if available_tf else '—'}** (1s/5s chưa hỗ trợ trên nguồn Alpaca miễn phí)")
+        with top_m:
+            if not coin.empty:
+                last = coin.iloc[-1]
+                row = overview.loc[overview["symbol"] == focus_symbol].iloc[0]
+                chg_val = row.get("change_pct")
+                tone = "up" if pd.notna(chg_val) and chg_val > 0 else ("down" if pd.notna(chg_val) and chg_val < 0 else "muted")
+                st.markdown(
+                    render_kpi_card("Giá hiện tại", fmt_price(last["close"]), fmt_pct(chg_val), tone),
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(render_kpi_card("Giá hiện tại", "—", "Chưa có dữ liệu"), unsafe_allow_html=True)
+        with top_r:
+            if not coin.empty:
+                last = coin.iloc[-1]
+                rsi_txt = f"{last['rsi_14']:.1f}" if pd.notna(last["rsi_14"]) else "—"
+                sma_txt = fmt_price(last["sma_20"]) if pd.notna(last["sma_20"]) else "—"
+                st.markdown(
+                    render_kpi_card(
+                        "Chỉ báo & Khối lượng (nến cuối)",
+                        f"RSI {rsi_txt} · SMA20 {sma_txt}",
+                        f"Volume: {last['volume']:,.6f} ({fmt_usd(last['quote_volume_usd'])})",
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+        if coin.empty:
+            st.info(f"Chưa có dữ liệu cho `{focus_symbol}` trong {selected_window_label.lower()}.")
+        else:
+            if (use_sma or use_rsi) and coin["sma_20"].isna().all():
+                st.caption("SMA-20 / RSI-14 chưa hiển thị vì Flink chưa xuất dữ liệu cho mã này.")
+            st.plotly_chart(build_price_chart(coin, use_candles, use_sma, use_rsi, use_vol), width="stretch")
+
+            c_tbl, c_guide = st.columns([1.45, 1])
+            with c_tbl:
+                with st.expander("Bảng OHLCV 1 phút (20 nến gần nhất)", expanded=True):
+                    t = coin.sort_values("time", ascending=False).head(20)
+                    st.dataframe(
+                        pd.DataFrame({
+                            "Thời gian": t["time"].dt.strftime("%d/%m %H:%M"),
+                            "Open": t["open"],
+                            "High": t["high"],
+                            "Low": t["low"],
+                            "Close": t["close"],
+                            "Avg (OHLC4)": t["avg_price"],
+                            "Volume": t["volume"],
+                        }),
+                        hide_index=True,
+                        width="stretch",
+                        height=280,
+                    )
+            with c_guide:
+                with st.expander("Giải thích nhanh các chỉ báo (dành cho người mới)", expanded=False):
+                    st.markdown(
+                        "- **OHLCV:** Giá Mở (**O**pen), Cao nhất (**H**igh), Thấp nhất (**L**ow), Đóng (**C**lose) và Khối lượng (**V**olume) trong 1 phút; **Avg (OHLC4)** là trung bình 4 mức giá.\n"
+                        "- **SMA-20:** Đường trung bình trượt 20 nến gần nhất, giúp nhìn xu hướng ngắn hạn mượt hơn.\n"
+                        "- **RSI-14:** Thang `0–100` phản ánh sức mạnh tương đối của các nhịp tăng/giảm trong 14 nến gần nhất (`>70` tăng mạnh, `<30` giảm mạnh).\n"
+                        "- *Chỉ mang tính mô tả dữ liệu lịch sử, không phải khuyến nghị mua/bán.*"
+                    )
+
+    # ========================================================================
+    # TAB C — MARKET COMPARISON
+    # ========================================================================
+    with tab_c:
+        norm, cmp_base, cmp_excluded = build_comparison_series(window_df, SYMBOLS)
+        if cmp_excluded:
+            st.warning(f"Coin thiếu/trễ dữ liệu (không đưa vào đường chuẩn hóa): {', '.join(cmp_excluded)}.")
+
+        if norm.empty:
+            st.info("Chưa đủ dữ liệu chung giữa ít nhất 2 đồng coin để so sánh công bằng.")
+        else:
+            c_ctrl, c_k1, c_k2 = st.columns([1.6, 1.2, 1.2])
+            with c_ctrl:
+                as_index = (
+                    st.radio("Chế độ chuẩn hóa", ["% thay đổi", "Chỉ số (mốc = 100)"], horizontal=True, key="cmp_mode")
+                    != "% thay đổi"
+                )
+                st.caption(f"Mốc cơ sở chung: **{fmt_time(cmp_base, '%d/%m %H:%M')}** (không nội suy dữ liệu thiếu).")
+            valid_cmp = overview[overview["comparable"] & overview["change_pct"].notna()] if "comparable" in overview.columns else pd.DataFrame()
+            with c_k1:
+                if not valid_cmp.empty:
+                    top_r = valid_cmp.loc[valid_cmp["change_pct"].idxmax()]
+                    st.markdown(render_kpi_card("Dẫn đầu kỳ", top_r["symbol"], fmt_pct(top_r["change_pct"]), "up"), unsafe_allow_html=True)
+            with c_k2:
+                vol_r = valid_cmp.dropna(subset=["volatility_pct"])
+                if not vol_r.empty:
+                    mv = vol_r.loc[vol_r["volatility_pct"].idxmax()]
+                    st.markdown(render_kpi_card("Dao động mạnh nhất", mv["symbol"], f"σ = {mv['volatility_pct']:.3f}% / phút", "muted"), unsafe_allow_html=True)
+
+            st.plotly_chart(build_comparison_chart(norm, as_index), width="stretch")
+
+            st.markdown("<div class='cme-section-title'>Bảng xếp hạng hiệu suất &amp; mức độ biến động</div>", unsafe_allow_html=True)
+            rank_df = overview.sort_values("change_pct", ascending=False, na_position="last")
+            rank_tbl = pd.DataFrame({
+                "Symbol": rank_df["symbol"],
+                "Status": rank_df["status"],
+                "Change (%)": rank_df["change_pct"],
+                "Volatility σ 1p (%)": rank_df["volatility_pct"],
+                "Volume (USD)": rank_df["quote_volume_usd"].map(fmt_usd),
+                "Bars": rank_df["bars"],
+            })
+            st.dataframe(
+                rank_tbl.style.map(_style_change_col, subset=["Change (%)"]),
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Change (%)": st.column_config.NumberColumn(format="%+.3f%%"),
+                    "Volatility σ 1p (%)": st.column_config.NumberColumn(format="%.3f%%"),
+                },
+            )
+
+    # ========================================================================
+    # TAB D — MARKET ACTIVITY (ACTIVITY FEED)
+    # ========================================================================
+    with tab_d:
+        st.caption(
+            "Phát hiện biến động giá, biên độ hoặc khối lượng bất thường dựa trên Z-score so với 30 nến liền trước. "
+            "Chỉ cung cấp thông tin mô tả, không phải tín hiệu mua/bán."
+        )
+        s1, s2, s3 = st.columns(3)
+        z_thr = s1.slider("Ngưỡng Z-score giá / biên độ", 2.0, 5.0, 3.0, 0.25, key="act_z")
+        min_move = s2.slider("Biến động tối thiểu (%)", 0.05, 1.0, 0.15, 0.05, key="act_min")
+        vz_thr = s3.slider("Ngưỡng Z-score khối lượng", 2.0, 6.0, 3.5, 0.25, key="act_vz")
+
+        events, diag = detect_market_anomalies(market_df, SYMBOLS, z_thr, min_move, vz_thr)
+        if not events.empty and win_start is not None:
+            events = events[events["time"] >= win_start]
+
+        if diag["insufficient_history"]:
+            st.warning(f"Chưa đủ {MIN_ANOMALY_HISTORY + 1} nến để đánh giá: {', '.join(diag['insufficient_history'])}.")
+        if diag["volume_unavailable"]:
+            st.info(f"Bỏ qua đột biến khối lượng cho {', '.join(diag['volume_unavailable'])} (ít nến có khối lượng > 0).")
+
+        if events.empty:
+            st.success(f"Không ghi nhận biến động bất thường nào trong {selected_window_label.lower()} với ngưỡng hiện tại.")
+        else:
+            counts = events.groupby("symbol").size()
+            default_idx = SYMBOLS.index(counts.idxmax()) if counts.idxmax() in SYMBOLS else 0
+            pick = st.selectbox("Xem chi tiết trên biểu đồ", SYMBOLS, index=default_idx, key="act_pick")
+            coin = window_df[window_df["symbol"] == pick]
+            st.plotly_chart(build_anomaly_chart(coin, events[events["symbol"] == pick], pick), width="stretch")
+
+            st.markdown(f"<div class='cme-section-title'>Activity Feed ({len(events)} sự kiện)</div>", unsafe_allow_html=True)
+            feed_html = "".join(
+                render_activity_item(
+                    r["time"].strftime("%d/%m %H:%M"),
+                    r["symbol"],
+                    r["type"],
+                    r["severity"],
+                    r["value"],
+                    r["z_score"],
+                    r["description"],
+                )
+                for _, r in events.head(25).iterrows()
+            )
+            st.markdown(feed_html, unsafe_allow_html=True)
+
+    # ========================================================================
+    # TAB E — SYSTEM MONITOR
+    # ========================================================================
+    with tab_e:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.markdown(
+            render_kpi_card("Redpanda", f"{snapshot['redpanda']['broker_count']} brokers" if health["redpanda_online"] else "Offline", "Kafka-compatible bus", "up" if health["redpanda_online"] else "down"),
+            unsafe_allow_html=True,
+        )
+        m2.markdown(
+            render_kpi_card("Apache Flink", health["flink_job_state"], EXPECTED_FLINK_JOB, "up" if health["flink_job_state"] == "RUNNING" else "down"),
+            unsafe_allow_html=True,
+        )
+        m3.markdown(
+            render_kpi_card("Tuổi dữ liệu giá", fmt_duration_s(health["price_age_s"]), f"Ngưỡng cảnh báo: {STALE_DATA_SECONDS}s"),
+            unsafe_allow_html=True,
+        )
+        m4.markdown(
+            render_kpi_card("Độ trễ Flink (trung vị)", fmt_duration_s(health["latency_s"]), "Từ đóng cửa sổ đến Redpanda"),
+            unsafe_allow_html=True,
+        )
+
+        col_l, col_r = st.columns(2)
+        with col_l:
+            st.markdown("<div class='cme-section-title'>Topic Redpanda</div>", unsafe_allow_html=True)
+            st.dataframe(
+                pd.DataFrame([{
+                    "Topic": mt["topic"],
+                    "Trạng thái": "Sẵn sàng" if mt["exists"] else "Thiếu",
+                    "Partitions": mt["partitions"],
+                    "Tổng message": mt["total_messages"],
+                    "Đã đọc": mt["read_messages"],
+                } for mt in (snapshot["price_meta"], snapshot["metric_meta"])]),
+                hide_index=True,
+                width="stretch",
+            )
+        with col_r:
+            st.markdown("<div class='cme-section-title'>Job trên Apache Flink</div>", unsafe_allow_html=True)
+            if snapshot["flink"]["online"]:
+                jobs = sorted(snapshot["flink"]["jobs"], key=lambda j: (j.get("state") != "RUNNING", -(j.get("start-time") or 0)))
+                st.dataframe(
+                    pd.DataFrame([{
+                        "Tên job": j.get("name"),
+                        "Trạng thái": j.get("state"),
+                        "Thời gian chạy": fmt_duration_s((j.get("duration") or 0) / 1000),
+                        "Tasks": f"{j.get('tasks', {}).get('running', 0)}/{j.get('tasks', {}).get('total', 0)}",
+                    } for j in jobs]),
+                    hide_index=True,
+                    width="stretch",
+                )
+            else:
+                st.error(f"Không truy cập được {FLINK_UI_URL}/jobs/overview")
+
+        st.markdown("<div class='cme-section-title'>Độ phủ dữ liệu theo đồng coin</div>", unsafe_allow_html=True)
+        ps = health["per_symbol"]
+        st.dataframe(
+            pd.DataFrame({
+                "Symbol": ps["symbol"],
+                "Status": ps["status"],
+                "Raw Price Bars": ps["price_bars"],
+                "Flink 1m Bars": ps["metric_bars"],
+                "Latest Price": ps["last_price_time"].map(lambda x: fmt_time(x, "%d/%m %H:%M")),
+                "Latest Flink Window": ps["last_metric_time"].map(lambda x: fmt_time(x, "%d/%m %H:%M")),
+                "Data Age": ps["age_s"].map(fmt_duration_s),
+            }),
+            hide_index=True,
+            width="stretch",
+        )
+
+
+run_every_arg = refresh_s if auto_refresh else None
+st.fragment(run_every=run_every_arg)(_render_dashboard_body)(
+    window_label, selected_symbol, candles, show_vol, show_sma, show_rsi
 )
-
-if auto:
-    time.sleep(interval)
-    st.cache_data.clear()
-    st.rerun()

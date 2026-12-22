@@ -5,11 +5,12 @@
 * **5 mã chuẩn (`symbol`):** Bắt buộc viết hoa, có dấu gạch chéo và khớp từng ký tự ở mọi tầng:
   `BTC/USD`, `ETH/USD`, `SOL/USD`, `DOGE/USD`, `XRP/USD`
   *(Nếu lấy từ `yfinance` trả về `BTC-USD`, Producer phải đổi sang `BTC/USD` trước khi gửi.)*
-* **Tên 3 topic Redpanda:** `crypto-prices`, `market-news`, `trading-signals`.
+* **Tên topic Redpanda đang hoạt động (Crypto Market Explorer):** `crypto-prices`, `market-metrics-1m`.
+  *(Các topic cũ `market-news`, `trading-signals` tạm tách sang `part3/legacy/` để bảo lưu cho giai đoạn tích hợp lại sau.)*
 * **Kafka Message Key:** Luôn đặt là chuỗi `symbol` (ví dụ `"BTC/USD"`) để mọi bản ghi của cùng một đồng đi vào đúng một partition, giữ nguyên thứ tự thời gian.
 * **Múi giờ & Định dạng thời gian (100% UTC):**
-  * **2 topic đầu vào (`crypto-prices`, `market-news`):** Dùng **Epoch milliseconds UTC** (số nguyên 13 chữ số, kiểu `BIGINT`, ví dụ `1797579300000`) để Flink SQL chuyển thẳng bằng `TO_TIMESTAMP_LTZ(ts, 3)` mà không lỗi chuỗi ngày giờ.
-  * **Topic đầu ra (`trading-signals`):** Dùng chuỗi **ISO-8601 UTC** (định dạng `YYYY-MM-DDTHH:MM:SSZ`, ví dụ `"2026-12-18T07:35:00Z"`) để FastAPI và Streamlit vẽ trực tiếp lên trục thời gian biểu đồ.
+  * **Topic đầu vào (`crypto-prices`):** Dùng **Epoch milliseconds UTC** (số nguyên 13 chữ số, kiểu `BIGINT`, ví dụ `1797579300000`) để Flink SQL chuyển thẳng bằng `TO_TIMESTAMP_LTZ(ts, 3)` mà không lỗi chuỗi ngày giờ.
+  * **Topic đầu ra (`market-metrics-1m`):** Dùng chuỗi **ISO-8601 UTC** (định dạng `YYYY-MM-DDTHH:MM:SSZ`, ví dụ `"2026-12-22T15:57:00Z"`) để Streamlit vẽ trực tiếp lên trục thời gian biểu đồ và đo độ trễ xử lý.
 * **Cấm `NaN` và `null` ở các trường số:**
   * Producer bắt buộc gọi `json.dumps(payload, allow_nan=False)` để chặn ngay từ nguồn nếu lọt `NaN`.
   * Nếu bản ghi giá thiếu `open`, `high`, `low` hoặc `close` $\rightarrow$ **bỏ qua gói tin**. Nếu thiếu `volume` $\rightarrow$ ép về `0.0`.
@@ -52,7 +53,36 @@
 
 ---
 
-### Topic 2: `market-news`
+---
+
+### Topic 2 (Đang hoạt động): `market-metrics-1m`
+* **Chiều dữ liệu:** Apache Flink SQL (`part3/ddl.sql`, job `crypto-market-explorer-1m`, cửa sổ `TUMBLE` 1 phút) $\rightarrow$ Redpanda $\rightarrow$ Streamlit (`part3/app_dashboard.py`).
+
+| Tên trường | Kiểu JSON | Kiểu Flink SQL | Mô tả |
+| :--- | :--- | :--- | :--- |
+| `symbol` | `string` | `STRING` | Mã cặp tiền mã hóa chuẩn |
+| `metric_time` | `string` | `TIMESTAMP_LTZ(3)` | Mốc đóng cửa sổ (`window_end`, ISO-8601 UTC) |
+| `window_start` | `string` | `TIMESTAMP_LTZ(3)` | Mốc mở cửa sổ 1 phút (ISO-8601 UTC) |
+| `window_end` | `string` | `TIMESTAMP_LTZ(3)` | Mốc đóng cửa sổ 1 phút (ISO-8601 UTC) |
+| `open_price` | `number` | `DOUBLE` | Giá mở cửa đầu cửa sổ (làm tròn 6 số lẻ) |
+| `high_price` | `number` | `DOUBLE` | Giá cao nhất trong cửa sổ 1 phút |
+| `low_price` | `number` | `DOUBLE` | Giá thấp nhất trong cửa sổ 1 phút |
+| `close_price` | `number` | `DOUBLE` | Giá đóng cửa cuối cửa sổ |
+| `avg_price` | `number` | `DOUBLE` | Giá trung bình đại diện nến OHLC4 `(open + high + low + close) / 4` |
+| `volume` | `number` | `DOUBLE` | Tổng khối lượng (coin) trong cửa sổ |
+| `quote_volume_usd` | `number` | `DOUBLE` | Khối lượng quy đổi ước tính (`volume * close_price`) |
+| `bar_count` | `integer` | `BIGINT` | Số bản ghi đầu vào được gộp trong cửa sổ |
+| `bar_range_pct` | `number` | `DOUBLE` | Biên độ nến `((high - low) / open) * 100` (%) |
+| `avg_range_pct_20` | `number` | `DOUBLE` | Trung bình biên độ 20 nến gần nhất (%) |
+| `sma_20` | `number` | `DOUBLE` | Trung bình trượt 20 nến gần nhất |
+| `rsi_14` | `number` | `DOUBLE` | Cutler's RSI 14 nến gần nhất (`[0.0, 100.0]`) |
+
+---
+
+### Topic Legacy (Tạm tách sang `part3/legacy/`): `market-news` & `trading-signals`
+*(Giữ lại đặc tả dưới đây để phục vụ giai đoạn tích hợp lại cảm xúc & tín hiệu khi có yêu cầu.)*
+
+### Topic 2 (Legacy): `market-news`
 * **Chiều dữ liệu:** `producer_news.py` (Alpaca News / RSS + FinBERT ONNX INT8) $\rightarrow$ Redpanda $\rightarrow$ Apache Flink SQL & FastAPI.
 * **Yêu cầu khởi động:** Nạp mồi tin tức gần đây trước khi bật `producer_crypto.py` và lưu `seen_ids` để không gửi lặp tin cũ.
 

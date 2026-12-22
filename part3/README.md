@@ -1,5 +1,50 @@
 # Hướng dẫn cài đặt & chạy Part 3
 
+## 0. Crypto Market Explorer — phạm vi hiện tại (cập nhật mới nhất)
+
+Hệ thống theo dõi, khám phá và so sánh 5 cặp crypto (`BTC/USD`, `ETH/USD`, `SOL/USD`, `DOGE/USD`, `XRP/USD`) gần thời gian thực.
+**Tạm thời không dùng** tin tức / FinBERT / tín hiệu BUY-SELL-HOLD (xem `legacy/README.md`).
+
+```
+Alpaca Crypto API ──► pipeline/price_producer.py ──► Redpanda: crypto-prices
+                                                        │
+                         Apache Flink (ddl.sql, TUMBLE 1 phút: OHLCV, giá TB/cao/thấp, SMA-20, RSI-14)
+                                                        │
+                                                        ▼
+                                        Redpanda: market-metrics-1m ──► Streamlit (app_dashboard.py)
+```
+
+| Topic | Schema JSON |
+|---|---|
+| `crypto-prices` | `{symbol, ts, open, high, low, close, volume, source}` *(ts: epoch ms UTC, mốc mở nến 1 phút)* |
+| `market-metrics-1m` | `{symbol, metric_time, window_start, window_end, open_price, high_price, low_price, close_price, avg_price, volume, quote_volume_usd, bar_count, bar_range_pct, avg_range_pct_20, sma_20, rsi_14}` *(thời gian ISO-8601 UTC)* |
+
+**Cấu trúc code giao diện:**
+
+| File | Vai trò |
+|---|---|
+| `app_dashboard.py` | Giao diện Streamlit (5 tab: Tổng quan, Khám phá giá, So sánh, Hoạt động thị trường, Giám sát hệ thống) |
+| `explorer/config.py` | Cấu hình (.env), khoảng thời gian, màu, hàm định dạng |
+| `explorer/data_source.py` | Đọc Redpanda, kiểm tra broker và REST API của Flink |
+| `explorer/analytics.py` | Tính toán thuần từ dữ liệu thật: KPI, Market Pulse, chuẩn hóa so sánh, phát hiện bất thường, sức khỏe hệ thống |
+| `explorer/charts.py` | Biểu đồ Plotly |
+
+**Chạy:** (Docker Desktop đang bật, tại thư mục `part3`)
+
+```powershell
+docker compose up -d                     # Redpanda + Flink, tự nộp ddl.sql
+..\.venv\Scripts\Activate
+python pipeline\price_producer.py        # terminal 1
+streamlit run app_dashboard.py           # terminal 2 -> http://localhost:8501
+```
+
+Nếu Flink đang chạy job cũ (`crypto-sma20-rsi14-riskgate`), hủy nó trên http://localhost:8081 rồi nộp lại: `docker compose run --rm sql-client`.
+
+> Khung tổng hợp hiện có: **1 phút**. Khung 1 giây / 5 giây chưa hỗ trợ vì nguồn Alpaca miễn phí chỉ trả nến 1 phút.
+> Các mục 4–8 bên dưới mô tả phiên bản trước (có tin tức và tín hiệu), giữ lại để tham khảo.
+
+---
+
 ## 1. Cài đặt môi trường ảo
 
 Nhập vào terminal:
