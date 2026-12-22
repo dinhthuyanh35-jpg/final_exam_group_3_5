@@ -19,7 +19,7 @@ ENV_PATH = BASE_DIR / "config" / ".env"
 load_dotenv(ENV_PATH)
 
 CRYPTO_SYMBOLS = [s.strip() for s in os.getenv("SYMBOLS", "").split(",") if s.strip()]
-BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9093")
 PRICES_TOPIC = os.getenv("PRICES_TOPIC", "crypto-prices")
 POLL_INTERVAL_SECONDS = int(os.getenv("PRICES_POLL_INTERVAL", "15"))
 WARMUP_BARS_PER_SYMBOL = 60

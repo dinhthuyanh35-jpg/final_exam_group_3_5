@@ -62,7 +62,7 @@ CREATE TABLE trading_signals_sink (
     signal STRING
 ) WITH (
     'connector' = 'kafka',
-    'topic' = 'trading_signals',
+    'topic' = 'trading-signals',
     'properties.bootstrap.servers' = 'redpanda-1:29092,redpanda-2:29093',
     'key.format' = 'raw',
     'key.fields' = 'symbol',

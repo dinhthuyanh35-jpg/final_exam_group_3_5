@@ -92,7 +92,7 @@
 | `sma_20` | `number` | `DOUBLE` | Làm tròn 4 chữ số thập phân | Trung bình trượt 20 nến gần nhất |
 | `rsi_14` | `number` | `DOUBLE` | Trong `[0.0, 100.0]`, làm tròn 2 chữ số | Cutler's RSI 14 nến gần nhất |
 | `avg_sentiment` | `number` | `DOUBLE` | Trong `[-1.0, 1.0]`, mặc định `0.0` nếu chưa có tin | Trung bình cảm xúc 6 giờ gần nhất |
-| `signal` | `string` | `STRING` | `"STRONG_BUY"`, `"BUY"`, `"HOLD"`, `"SELL"`, `"STRONG_SELL"` | Tín hiệu hành động cuối cùng |
+| `signal` | `string` | `STRING` | , `"BUY"`, `"HOLD"`, `"SELL"` | Tín hiệu hành động cuối cùng |
 
 **Mẫu JSON chuẩn (`key = "BTC/USD"`):**
 ```json

@@ -44,7 +44,7 @@ CRYPTO_CONTEXT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9093")
 NEWS_TOPIC = os.getenv("NEWS_TOPIC", "market-news")
 POLL_INTERVAL_SECONDS = int(os.getenv("NEWS_POLL_INTERVAL", "30"))
 MAX_SEEN_IDS = 2000

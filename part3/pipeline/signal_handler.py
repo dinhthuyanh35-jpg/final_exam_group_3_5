@@ -22,8 +22,8 @@ load_dotenv(ENV_PATH)
 API_KEY = os.getenv("ALPACA_API_KEY")
 SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
 
-BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-SIGNALS_TOPIC = os.getenv("SIGNALS_TOPIC", "trading_signals")
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9093")
+SIGNALS_TOPIC = os.getenv("SIGNALS_TOPIC", "trading-signals")
 CONSUMER_GROUP = os.getenv("SIGNAL_CONSUMER_GROUP", "signal-handler-group")
 
 # Cấu hình quản trị rủi ro (có thể ghi đè trong part3/config/.env)

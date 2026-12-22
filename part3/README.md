@@ -117,7 +117,7 @@ Muốn nộp lại toàn bộ DDL thủ công, chạy `docker compose run --rm s
 
 **Mục đích cuối cùng:** Biến luồng dữ liệu chạy ngầm trong Redpanda/Flink thành **API chuẩn** (FastAPI giữ cache RAM, tránh Streamlit tạo lại Kafka Consumer mỗi lần refresh) và **Dashboard trực quan real-time** (Streamlit hiển thị giá, cảm xúc FinBERT và tín hiệu `BUY/SELL/HOLD` cho demo & báo cáo).
 
-### Hợp đồng dữ liệu JSON (Redpanda host: `localhost:9092`)
+### Hợp đồng dữ liệu JSON (Redpanda host: `localhost:9093`)
 
 | Topic | Schema JSON |
 |---|---|
