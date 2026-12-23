@@ -1,4 +1,5 @@
 /.venv/
+part3/.venv/
 /part3/config/.env
 __pycache__/
 part3/models/
